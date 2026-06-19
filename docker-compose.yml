@@ -1,0 +1,133 @@
+# docker-compose.yml
+# Run: docker compose up --build
+# Access aggregator: http://localhost:8000
+#
+# Named volumes (data persists across container removal):
+#   mysql_data  → /var/lib/mysql       (MySQL databases)
+#   redis_data  → /data                (Redis AOF/RDB snapshots)
+#
+# Network: all services communicate on internal bridge "appnet"
+# No external ports exposed except aggregator:8000 for local demo.
+
+version: "3.9"
+
+services:
+
+  # ── Message Broker ────────────────────────────────────────────────────────
+  broker:
+    image: redis:7-alpine
+    container_name: uts_broker
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --save 60 1
+    volumes:
+      - redis_data:/data
+    networks:
+      - appnet
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # ── Persistent Storage ────────────────────────────────────────────────────
+  storage:
+    image: mysql:8.0
+    container_name: uts_storage
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: eventsdb
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: apppass
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - appnet
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "appuser", "-papppass"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── Aggregator (API + Workers) ────────────────────────────────────────────
+  aggregator:
+    build:
+      context: ./aggregator
+      dockerfile: Dockerfile
+    image: uts-aggregator:latest
+    container_name: uts_aggregator
+    depends_on:
+      broker:
+        condition: service_healthy
+      storage:
+        condition: service_healthy
+    environment:
+      # MySQL
+      MYSQL_HOST: storage
+      MYSQL_PORT: 3306
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: apppass
+      MYSQL_DATABASE: eventsdb
+      # Redis
+      REDIS_HOST: broker
+      REDIS_PORT: 6379
+      # Workers
+      NUM_WORKERS: 3
+      WORKER_BATCH_SIZE: 10
+      WORKER_BLOCK_MS: 1000
+    ports:
+      - "8000:8080"
+    networks:
+      - appnet
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  # ── Publisher (Event Simulator) ───────────────────────────────────────────
+  publisher:
+    build:
+      context: ./publisher
+      dockerfile: Dockerfile
+    image: uts-publisher:latest
+    container_name: uts_publisher
+    depends_on:
+      aggregator:
+        condition: service_healthy
+    environment:
+      TARGET_URL: http://aggregator:8080/publish
+      TOTAL_EVENTS: 25000
+      BATCH_SIZE: 20
+      DELAY_MS: 10
+      DUPLICATE_RATIO: 0.35
+      UNIQUE_POOL_SIZE: 500
+      TOPICS: "order.created,payment.done,user.registered,inventory.updated"
+      SOURCE: publisher-service
+    networks:
+      - appnet
+    restart: "no"
+
+# ── Named Volumes ─────────────────────────────────────────────────────────────
+# Data is preserved across: docker compose down (without -v)
+# To wipe data:            docker compose down -v
+volumes:
+  mysql_data:
+    driver: local
+    # Stores: MySQL InnoDB tablespace, processed_events, outbox, stats_counter
+  redis_data:
+    driver: local
+    # Stores: Redis AOF log + RDB snapshot for stream durability
+
+# ── Network ───────────────────────────────────────────────────────────────────
+# Internal bridge only — no external access to broker/storage
+networks:
+  appnet:
+    driver: bridge
